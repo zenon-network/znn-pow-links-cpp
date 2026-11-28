@@ -1,8 +1,9 @@
 #include "pow_links.hpp"
 #include "sha3.hpp"
 
-#include <random>
+#include <cstdint>
 #include <cstring>
+#include <random>
 
 const int kDataSize = 40;
 
@@ -17,17 +18,21 @@ void hash(Hash& ans, const Data& in) {
 }
 
 Hash getTarget(int64 difficulty) {
-    // set big to 1 << 64
-    __int128_t big = (1LL << 62);
-    big *= 4;
-
-    __int128_t x = big / difficulty;
-    x = big - x;
+    // Compute x = 2^64 - floor(2^64 / difficulty) using portable 64-bit
+    // unsigned arithmetic (supports 32-bit targets like Android armeabi-v7a
+    // and MSVC where __int128_t is unavailable).
+    uint64_t d = static_cast<uint64_t>(difficulty);
+    uint64_t q = UINT64_MAX / d;
+    uint64_t r = UINT64_MAX % d;
+    if (r == d - 1) {
+        q += 1;
+    }
+    uint64_t x = static_cast<uint64_t>(0) - q;
 
     Hash h;
-    // set little ending encoding
+    // set little endian encoding
     for (int i = 0; i < 8; i += 1) {
-        h[i] = (x >> (i * 8)) & 255;
+        h[i] = static_cast<uint8_t>((x >> (i * 8)) & 0xFF);
     }
     return h;
 }
@@ -95,7 +100,7 @@ Hash generate(const InHash& in, int64 difficulty) {
             return dataToNonce(data);
         }
 
-        if (not nextData(data, entropy.size())) {
+        if (!nextData(data, entropy.size())) {
             data = getData(getRandomSeed(), in);
         }
     }
@@ -112,7 +117,7 @@ Hash benchmark(int64 difficulty) {
             return dataToNonce(data);
         }
 
-        if (not nextData(data, kOutSize)) {
+        if (!nextData(data, kOutSize)) {
             return Hash();
         }
     }

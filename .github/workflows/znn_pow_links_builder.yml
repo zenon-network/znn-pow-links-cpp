@@ -4,176 +4,431 @@ on:
   push:
     branches:
       - master
-  # Allows you to run this workflow manually from the Actions tab
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - master
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional Git tag to publish a GitHub Release (leave empty to build & verify only)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_NDK_VERSION: r27d
 
 jobs:
   build-macos:
-    runs-on: macos-12
+    runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
       - name: Setup environment
         run: |
           brew install cmake emscripten
-          brew cleanup
           cmake --version
           emcc --version
+          xcodebuild -version
+
       - name: Setup ios-cmake
-        run: git clone https://github.com/leetal/ios-cmake.git
-      - name: Create output directories for resulting binaries
+        run: git clone --depth 1 https://github.com/leetal/ios-cmake.git
+
+      - name: Create output directories
         run: |
-          mkdir ios64
-          mkdir simulator64
-          mkdir simulatorarm64
-          mkdir simulator
-          mkdir darwin
-          mkdir wasm
-          mkdir releases
+          mkdir -p ios64 simulator64 simulatorarm64 simulator darwin wasm releases
+
       - name: Build ios-arm64 framework
         run: |
-          cmake CMakeLists.txt -G Xcode -DCMAKE_TOOLCHAIN_FILE=ios-cmake/ios.toolchain.cmake -DPLATFORM=OS64
-          cmake --build . --config Release
-          cp -R build/Release/pow_links.framework/ ios64/pow_links.framework
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
+          cmake -S . -B build-ios64 -G Xcode \
+            -DCMAKE_TOOLCHAIN_FILE="${GITHUB_WORKSPACE}/ios-cmake/ios.toolchain.cmake" \
+            -DPLATFORM=OS64 \
+            -DDEPLOYMENT_TARGET=13.0 \
+            -DENABLE_BITCODE=0 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY=""
+          cmake --build build-ios64 --config Release -- \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          FRAMEWORK_PATH="$(find build-ios64/build -maxdepth 2 -name pow_links.framework -type d | head -n 1)"
+          test -n "${FRAMEWORK_PATH}"
+          cp -a "${FRAMEWORK_PATH}" ios64/pow_links.framework
+
       - name: Build ios-simulator-x86_64 framework
         run: |
-          cmake CMakeLists.txt -G Xcode -DCMAKE_TOOLCHAIN_FILE=ios-cmake/ios.toolchain.cmake -DPLATFORM=SIMULATOR64
-          cmake --build . --config Release
-          cp -R build/Release/pow_links.framework/ simulator64/pow_links.framework
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
+          cmake -S . -B build-sim-x64 -G Xcode \
+            -DCMAKE_TOOLCHAIN_FILE="${GITHUB_WORKSPACE}/ios-cmake/ios.toolchain.cmake" \
+            -DPLATFORM=SIMULATOR64 \
+            -DDEPLOYMENT_TARGET=13.0 \
+            -DENABLE_BITCODE=0 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY=""
+          cmake --build build-sim-x64 --config Release -- \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          FRAMEWORK_PATH="$(find build-sim-x64/build -maxdepth 2 -name pow_links.framework -type d | head -n 1)"
+          test -n "${FRAMEWORK_PATH}"
+          cp -a "${FRAMEWORK_PATH}" simulator64/pow_links.framework
+
       - name: Build ios-simulator-arm64 framework
         run: |
-          cmake CMakeLists.txt -G Xcode -DCMAKE_TOOLCHAIN_FILE=ios-cmake/ios.toolchain.cmake -DPLATFORM=SIMULATORARM64
-          cmake --build . --config Release
-          cp -R build/Release/pow_links.framework/ simulatorarm64/pow_links.framework
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
-      - name: Build darwin dynamic library and framework
+          cmake -S . -B build-sim-arm64 -G Xcode \
+            -DCMAKE_TOOLCHAIN_FILE="${GITHUB_WORKSPACE}/ios-cmake/ios.toolchain.cmake" \
+            -DPLATFORM=SIMULATORARM64 \
+            -DDEPLOYMENT_TARGET=13.0 \
+            -DENABLE_BITCODE=0 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY=""
+          cmake --build build-sim-arm64 --config Release -- \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          FRAMEWORK_PATH="$(find build-sim-arm64/build -maxdepth 2 -name pow_links.framework -type d | head -n 1)"
+          test -n "${FRAMEWORK_PATH}"
+          cp -a "${FRAMEWORK_PATH}" simulatorarm64/pow_links.framework
+
+      - name: Create fat ios-simulator framework
         run: |
-          cmake CMakeLists.txt
-          cmake --build . --config Release
-          cp -R build/pow_links.framework/ darwin/pow_links.framework
-          cp build/pow_links.framework/Versions/C/pow_links darwin/libpow_links.dylib
-          cp build/generator darwin/generator
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
-      - name: Create simulator
+          cp -a simulator64/pow_links.framework simulator/pow_links.framework
+          lipo -create \
+            simulator64/pow_links.framework/pow_links \
+            simulatorarm64/pow_links.framework/pow_links \
+            -output simulator/pow_links.framework/pow_links
+
+      - name: Build darwin universal framework and dynamic library
         run: |
-          cp -r ./simulator64/pow_links.framework simulator/
-          lipo -create simulator64/pow_links.framework/pow_links simulatorarm64/pow_links.framework/pow_links -output simulator/pow_links.framework/pow_links
+          cmake -S . -B build-darwin \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+          cmake --build build-darwin --config Release --parallel
+          cp -a build-darwin/build/pow_links.framework darwin/pow_links.framework
+          cp -L build-darwin/build/pow_links.framework/Versions/C/pow_links darwin/libpow_links.dylib
+          cp build-darwin/build/generator darwin/generator
+
       - name: Build wasm
-        run: emcc -O3 -s WASM=1 -s EXTRA_EXPORTED_RUNTIME_METHODS='["cwrap"]' -s EXPORT_ALL=1 -s LINKABLE=1 src/pow_links.cpp SHA3IUF/sha3.c src/bridge.cpp -o wasm/znn-pow-links.js
+        run: |
+          emcc -O3 -c SHA3IUF/sha3.c -o wasm/sha3.o
+          em++ -O3 -std=c++17 \
+            -s WASM=1 \
+            -s EXPORTED_RUNTIME_METHODS='["cwrap"]' \
+            -s EXPORT_ALL=1 \
+            -s LINKABLE=1 \
+            src/pow_links.cpp src/bridge.cpp wasm/sha3.o \
+            -o wasm/znn-pow-links.js
+          rm -f wasm/sha3.o
+
       - name: Create xcframework
-        run: xcodebuild -create-xcframework -framework darwin/pow_links.framework -framework ios64/pow_links.framework -framework simulator/pow_links.framework -output pow_links.xcframework
+        run: |
+          xcodebuild -create-xcframework \
+            -framework darwin/pow_links.framework \
+            -framework ios64/pow_links.framework \
+            -framework simulator/pow_links.framework \
+            -output pow_links.xcframework
+
+      - name: Verify Apple and Wasm artifacts
+        run: |
+          set -euo pipefail
+
+          check_apple_binary() {
+            local bin="$1"
+            shift
+            local expected_archs=("$@")
+            local actual_archs
+            actual_archs="$(lipo -archs "${bin}")"
+            echo "Checking ${bin} (archs: ${actual_archs})"
+            for arch in "${expected_archs[@]}"; do
+              if ! grep -qw "${arch}" <<< "${actual_archs}"; then
+                echo "ERROR: ${bin} missing expected arch ${arch} (got: ${actual_archs})"
+                exit 1
+              fi
+              local syms
+              syms="$(nm -arch "${arch}" -gU "${bin}")"
+              for sym in _generatePoW _benchmark; do
+                if ! grep -qE " T ${sym}$" <<< "${syms}"; then
+                  echo "ERROR: ${bin} (${arch}) missing exported symbol ${sym}"
+                  exit 1
+                fi
+              done
+            done
+          }
+
+          check_apple_binary darwin/libpow_links.dylib arm64 x86_64
+          check_apple_binary ios64/pow_links.framework/pow_links arm64
+          check_apple_binary simulator/pow_links.framework/pow_links arm64 x86_64
+
+          test -d pow_links.xcframework/ios-arm64/pow_links.framework
+          test -d pow_links.xcframework/ios-arm64_x86_64-simulator/pow_links.framework
+          test -d pow_links.xcframework/macos-arm64_x86_64/pow_links.framework
+
+          test -s wasm/znn-pow-links.js
+          test -s wasm/znn-pow-links.wasm
+
+          ./darwin/generator 100000 0000000000000000000000000000000000000000000000000000000000000000
+
       - name: Archive files
         run: |
-          zip -r pow_links.xcframework.zip pow_links.xcframework
+          zip -ry pow_links.xcframework.zip pow_links.xcframework
           zip -j libpow_links-darwin-universal.zip darwin/libpow_links.dylib darwin/generator
           zip -jr libpow_links-wasm.zip wasm/*
-      - name: Copy archived files to releases
-        run: cp pow_links.xcframework.zip libpow_links-darwin-universal.zip libpow_links-wasm.zip releases/
-      - uses: actions/upload-artifact@v3
+          cp pow_links.xcframework.zip libpow_links-darwin-universal.zip libpow_links-wasm.zip releases/
+
+      - uses: actions/upload-artifact@v4
         with:
           name: macos-artifacts
           path: releases/
+
   build-linux:
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
       - name: Setup environment
         run: |
-          sudo apt update
-          sudo apt upgrade -y
-          sudo apt install -y build-essential cmake zip unzip wget mingw-w64 gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            zip \
+            unzip \
+            wget \
+            mingw-w64 \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu
           cmake --version
-      - name: Create output directories for resulting binaries
+
+      - name: Create output directories
         run: |
-          mkdir linux-amd64
-          mkdir linux-arm64
-          mkdir android-arm64_v8a
-          mkdir android-x86_64
-          mkdir windows-amd64
-          mkdir releases
+          mkdir -p \
+            linux-amd64 \
+            linux-arm64 \
+            android-arm64_v8a \
+            android-x86_64 \
+            android-armeabi_v7a \
+            windows-amd64 \
+            releases
+
       - name: Build linux-amd64 shared library
         run: |
-          cmake CMakeLists.txt
-          cmake --build . --config Release
-          cp build/libpow_links.so linux-amd64/libpow_links.so
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
+          cmake -S . -B build-linux-amd64 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux-amd64 --config Release --parallel
+          strip --strip-unneeded build-linux-amd64/build/libpow_links.so
+          cp build-linux-amd64/build/libpow_links.so linux-amd64/libpow_links.so
+
       - name: Build linux-arm64 shared library
         run: |
-          cmake CMakeLists.txt -DCMAKE_TOOLCHAIN_FILE=aarch64-linux-gnu.cmake
-          cmake --build . --config Release
-          cp build/libpow_links.so linux-arm64/libpow_links.so
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
+          cmake -S . -B build-linux-arm64 \
+            -DCMAKE_TOOLCHAIN_FILE="${GITHUB_WORKSPACE}/aarch64-linux-gnu.cmake" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux-arm64 --config Release --parallel
+          aarch64-linux-gnu-strip --strip-unneeded build-linux-arm64/build/libpow_links.so
+          cp build-linux-arm64/build/libpow_links.so linux-arm64/libpow_links.so
+
       - name: Setup Android NDK
         run: |
-          wget -q https://dl.google.com/android/repository/android-ndk-r25-linux.zip
-          unzip -q android-ndk-r25-linux.zip
-      - name: Build android-arm64_v8a shared library
+          NDK_ZIP="android-ndk-${ANDROID_NDK_VERSION}-linux.zip"
+          wget -q "https://dl.google.com/android/repository/${NDK_ZIP}"
+          unzip -q "${NDK_ZIP}"
+          rm -f "${NDK_ZIP}"
+          NDK_DIR="${GITHUB_WORKSPACE}/android-ndk-${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "LLVM_TOOLCHAIN=${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "${GITHUB_ENV}"
+
+      - name: Build Android shared libraries (arm64-v8a, x86_64, armeabi-v7a)
         run: |
-          cmake CMakeLists.txt -DCMAKE_SYSTEM_NAME=Android -DCMAKE_ANDROID_ARCH_ABI=arm64-v8a -DCMAKE_ANDROID_NDK=/home/runner/work/znn-pow-links-cpp/znn-pow-links-cpp/android-ndk-r25 -DCMAKE_ANDROID_STL_TYPE=c++_shared
-          cmake --build . --config Release
-          cp build/libpow_links.so android-arm64_v8a/libpow_links.so
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
-      - name: Build android-x86_64 shared library
-        run: |
-          cmake CMakeLists.txt -DCMAKE_SYSTEM_NAME=Android -DCMAKE_ANDROID_ARCH_ABI=x86_64 -DCMAKE_ANDROID_NDK=/home/runner/work/znn-pow-links-cpp/znn-pow-links-cpp/android-ndk-r25 -DCMAKE_ANDROID_STL_TYPE=c++_shared
-          cmake --build . --config Release
-          cp build/libpow_links.so android-x86_64/libpow_links.so
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
+          set -euo pipefail
+          for entry in "arm64-v8a:android-arm64_v8a" "x86_64:android-x86_64" "armeabi-v7a:android-armeabi_v7a"; do
+            ABI="${entry%%:*}"
+            OUT_DIR="${entry##*:}"
+            BUILD_DIR="build-android-${ABI}"
+            echo "Building Android ABI ${ABI} -> ${OUT_DIR}"
+            cmake -S . -B "${BUILD_DIR}" \
+              -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK}/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="${ABI}" \
+              -DANDROID_PLATFORM=android-21 \
+              -DANDROID_STL=c++_static \
+              -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+              -DCMAKE_BUILD_TYPE=Release
+            cmake --build "${BUILD_DIR}" --config Release --parallel
+            "${LLVM_TOOLCHAIN}/llvm-strip" --strip-unneeded "${BUILD_DIR}/build/libpow_links.so"
+            cp "${BUILD_DIR}/build/libpow_links.so" "${OUT_DIR}/libpow_links.so"
+          done
+
       - name: Build windows-amd64 dynamic library
         run: |
-          cmake CMakeLists.txt -DCMAKE_TOOLCHAIN_FILE=mingw-w64-x86_64.cmake
-          cmake --build . --config Release
-          cp build/libpow_links.dll windows-amd64/libpow_links.dll
-          cp build/generator.exe windows-amd64/generator.exe
+          cmake -S . -B build-windows-amd64 \
+            -DCMAKE_TOOLCHAIN_FILE="${GITHUB_WORKSPACE}/mingw-w64-x86_64.cmake" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-windows-amd64 --config Release --parallel
+          cp build-windows-amd64/build/libpow_links.dll windows-amd64/libpow_links.dll
+          cp build-windows-amd64/build/generator.exe windows-amd64/generator.exe
+
+      - name: Verify Linux, Android 16 KB alignment & symbols, and Windows artifacts
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          llvm_readelf = os.path.join(os.environ["LLVM_TOOLCHAIN"], "llvm-readelf")
+
+          def run(cmd):
+              res = subprocess.run(cmd, check=True, text=True, capture_output=True)
+              return res.stdout
+
+          def check_elf_exports(readelf_bin, so_path, required_symbols):
+              out = run([readelf_bin, "--dyn-syms", "-W", so_path])
+              exported = set()
+              for line in out.splitlines():
+                  parts = line.split()
+                  if len(parts) >= 8 and parts[3] == "FUNC" and parts[4] in ("GLOBAL", "WEAK") and parts[6] != "UND":
+                      name = parts[7].split("@")[0]
+                      exported.add(name)
+              missing = [s for s in required_symbols if s not in exported]
+              if missing:
+                  raise RuntimeError(f"{so_path}: missing exported symbols {missing}")
+              print(f"OK exports ({', '.join(required_symbols)}): {so_path}")
+
+          def check_android_so(so_path, require_16kb):
+              # 1. Verify PT_LOAD alignment
+              phdrs = run([llvm_readelf, "-lW", so_path])
+              load_aligns = []
+              for line in phdrs.splitlines():
+                  parts = line.split()
+                  if parts and parts[0] == "LOAD":
+                      align = int(parts[-1], 0)
+                      load_aligns.append(align)
+              if not load_aligns:
+                  raise RuntimeError(f"{so_path}: no PT_LOAD segments found")
+              if require_16kb:
+                  bad = [hex(a) for a in load_aligns if a < 16384 or (a % 16384) != 0]
+                  if bad:
+                      raise RuntimeError(f"{so_path}: expected 16 KB (0x4000) PT_LOAD alignment, got {[hex(a) for a in load_aligns]}")
+              print(f"OK PT_LOAD align ({[hex(a) for a in load_aligns]}): {so_path}")
+
+              # 2. Verify exported FFI symbols
+              check_elf_exports(llvm_readelf, so_path, ["generatePoW", "benchmark"])
+
+              # 3. Verify SONAME and zero libc++_shared.so dependency
+              dyn = run([llvm_readelf, "-dW", so_path])
+              if "libc++_shared.so" in dyn:
+                  raise RuntimeError(f"{so_path}: unexpected DT_NEEDED dependency on libc++_shared.so")
+              if "[libpow_links.so]" not in dyn:
+                  raise RuntimeError(f"{so_path}: expected SONAME [libpow_links.so], got:\n{dyn}")
+              print(f"OK DT_NEEDED/SONAME (no libc++_shared.so): {so_path}")
+
+          check_android_so("android-arm64_v8a/libpow_links.so", require_16kb=True)
+          check_android_so("android-x86_64/libpow_links.so", require_16kb=True)
+          check_android_so("android-armeabi_v7a/libpow_links.so", require_16kb=False)
+
+          check_elf_exports("readelf", "linux-amd64/libpow_links.so", ["generatePoW", "benchmark"])
+          check_elf_exports("readelf", "linux-arm64/libpow_links.so", ["generatePoW", "benchmark"])
+
+          win_dump = run(["x86_64-w64-mingw32-objdump", "-p", "windows-amd64/libpow_links.dll"])
+          for sym in ("generatePoW", "benchmark"):
+              if sym not in win_dump:
+                  raise RuntimeError(f"windows-amd64/libpow_links.dll: missing export {sym}")
+          for bad_dll in ("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll"):
+              if bad_dll in win_dump:
+                  raise RuntimeError(f"windows-amd64/libpow_links.dll: unexpected runtime dependency on {bad_dll}")
+          print("OK Windows DLL exports and static runtime: windows-amd64/libpow_links.dll")
+          PY
+
+          ./build-linux-amd64/build/generator 100000 0000000000000000000000000000000000000000000000000000000000000000
+
       - name: Archive files
         run: |
           zip -jr libpow_links-linux-amd64.zip linux-amd64/*
           zip -jr libpow_links-linux-arm64.zip linux-arm64/*
           zip -jr libpow_links-android-arm64_v8a.zip android-arm64_v8a/*
           zip -jr libpow_links-android-x86_64.zip android-x86_64/*
+          zip -jr libpow_links-android-armeabi_v7a.zip android-armeabi_v7a/*
           zip -jr libpow_links-windows-amd64.zip windows-amd64/*
-      - name: Copy archived files to releases
-        run: cp libpow_links-linux-amd64.zip  libpow_links-linux-arm64.zip libpow_links-android-arm64_v8a.zip libpow_links-android-x86_64.zip libpow_links-windows-amd64.zip releases/
-      - uses: actions/upload-artifact@v3
+          cp \
+            libpow_links-linux-amd64.zip \
+            libpow_links-linux-arm64.zip \
+            libpow_links-android-arm64_v8a.zip \
+            libpow_links-android-x86_64.zip \
+            libpow_links-android-armeabi_v7a.zip \
+            libpow_links-windows-amd64.zip \
+            releases/
+
+      - uses: actions/upload-artifact@v4
         with:
           name: linux-artifacts
           path: releases/
-  make-release:
-        needs: [build-macos, build-linux]
-        runs-on: ubuntu-20.04
-        steps:
-          - uses: actions/download-artifact@v3
-            with:
-              name: macos-artifacts
-          - uses: actions/download-artifact@v3
-            with:
-              name: linux-artifacts
-          - name: Prepare releases directory
-            run: |
-              mkdir releases
-              cp pow_links.xcframework.zip libpow_links-darwin-universal.zip libpow_links-wasm.zip libpow_links-linux-amd64.zip libpow_links-linux-arm64.zip libpow_links-android-arm64_v8a.zip libpow_links-android-x86_64.zip libpow_links-windows-amd64.zip releases/
-          - name: Generate checksums
-            run: |
-              cd releases
-              echo $(sha256sum *)
-              echo $(sha256sum *) >> SHA256CHECKSUMS.txt
-          - name: Upload files to a GitHub release
-            uses: svenstaro/upload-release-action@2.6.1
-            with:
-              repo_token: ${{ secrets.GITHUB_TOKEN }}
-              file: releases/*
-              tag: v0.0.1-alpha
-              file_glob: true
-              overwrite: true
-              body: ""
+
+  package-release:
+    needs: [build-macos, build-linux]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-artifacts
+          path: releases
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-artifacts
+          path: releases
+
+      - name: Verify bundle and generate checksums
+        run: |
+          set -euo pipefail
+          cd releases
+          for f in \
+            pow_links.xcframework.zip \
+            libpow_links-darwin-universal.zip \
+            libpow_links-wasm.zip \
+            libpow_links-linux-amd64.zip \
+            libpow_links-linux-arm64.zip \
+            libpow_links-android-arm64_v8a.zip \
+            libpow_links-android-x86_64.zip \
+            libpow_links-android-armeabi_v7a.zip \
+            libpow_links-windows-amd64.zip; do
+            test -s "${f}"
+          done
+          sha256sum *.zip > SHA256CHECKSUMS.txt
+          cat SHA256CHECKSUMS.txt
+          sha256sum -c SHA256CHECKSUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: releases/
+
+  publish-release:
+    needs: [package-release]
+    runs-on: ubuntu-22.04
+    if: >-
+      github.event_name != 'pull_request' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: releases
+
+      - name: Upload files to a GitHub release
+        uses: svenstaro/upload-release-action@2.9.0
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: releases/*
+          tag: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          file_glob: true
+          overwrite: true
+          release_name: "PoW Links Library for NoM"
+          body: ""
