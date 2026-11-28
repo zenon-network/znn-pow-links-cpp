@@ -18,9 +18,14 @@ void hash(Hash& ans, const Data& in) {
 }
 
 Hash getTarget(int64 difficulty) {
+    if (difficulty <= 0) {
+        return Hash{};
+    }
+
     // Compute x = 2^64 - floor(2^64 / difficulty) using portable 64-bit
     // unsigned arithmetic (supports 32-bit targets like Android armeabi-v7a
     // and MSVC where __int128_t is unavailable).
+    // Casting difficulty to uint64_t is safe because difficulty > 0 above.
     uint64_t d = static_cast<uint64_t>(difficulty);
     uint64_t q = UINT64_MAX / d;
     uint64_t r = UINT64_MAX % d;
