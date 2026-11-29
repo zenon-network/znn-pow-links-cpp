@@ -4,176 +4,741 @@ on:
   push:
     branches:
       - master
-  # Allows you to run this workflow manually from the Actions tab
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - master
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional Git tag to publish a GitHub Release (leave empty to build & verify only)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_NDK_VERSION: r27d
+  ANDROID_NDK_SHA256: '601246087a682d1944e1e16dd85bc6e49560fe8b6d61255be2829178c8ed15d9'
+  IOS_CMAKE_SHA: 'b36d5bce6f9a2d11d9f144bd5882ba31cfdca420'
+  IOS_DEPLOYMENT_TARGET: '13.0'
+  LINUX_MAX_GLIBC: '2.28'
 
 jobs:
   build-macos:
-    runs-on: macos-12
+    runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
       - name: Setup environment
         run: |
-          brew install cmake emscripten
-          brew cleanup
+          if ! command -v cmake >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake
+          fi
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install emscripten
           cmake --version
           emcc --version
+          node --version
+          xcodebuild -version
+
       - name: Setup ios-cmake
-        run: git clone https://github.com/leetal/ios-cmake.git
-      - name: Create output directories for resulting binaries
         run: |
-          mkdir ios64
-          mkdir simulator64
-          mkdir simulatorarm64
-          mkdir simulator
-          mkdir darwin
-          mkdir wasm
-          mkdir releases
+          set -euo pipefail
+          git init "${RUNNER_TEMP}/ios-cmake"
+          git -C "${RUNNER_TEMP}/ios-cmake" remote add origin https://github.com/leetal/ios-cmake.git
+          git -C "${RUNNER_TEMP}/ios-cmake" fetch --depth 1 origin "${IOS_CMAKE_SHA}"
+          git -C "${RUNNER_TEMP}/ios-cmake" checkout --detach FETCH_HEAD
+
+      - name: Create output directories
+        run: |
+          mkdir -p ios64 simulator64 simulatorarm64 simulator darwin wasm releases
+
       - name: Build ios-arm64 framework
         run: |
-          cmake CMakeLists.txt -G Xcode -DCMAKE_TOOLCHAIN_FILE=ios-cmake/ios.toolchain.cmake -DPLATFORM=OS64
-          cmake --build . --config Release
-          cp -R build/Release/pow_links.framework/ ios64/pow_links.framework
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
+          set -euo pipefail
+          cmake -S . -B build-ios64 -G Xcode \
+            -DCMAKE_TOOLCHAIN_FILE="${RUNNER_TEMP}/ios-cmake/ios.toolchain.cmake" \
+            -DPLATFORM=OS64 \
+            -DDEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}" \
+            -DENABLE_BITCODE=OFF \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY=""
+          cmake --build build-ios64 --config Release -- \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          test -f build-ios64/build/Release/pow_links.framework/pow_links
+          cp -a build-ios64/build/Release/pow_links.framework ios64/pow_links.framework
+
       - name: Build ios-simulator-x86_64 framework
         run: |
-          cmake CMakeLists.txt -G Xcode -DCMAKE_TOOLCHAIN_FILE=ios-cmake/ios.toolchain.cmake -DPLATFORM=SIMULATOR64
-          cmake --build . --config Release
-          cp -R build/Release/pow_links.framework/ simulator64/pow_links.framework
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
+          set -euo pipefail
+          cmake -S . -B build-sim-x64 -G Xcode \
+            -DCMAKE_TOOLCHAIN_FILE="${RUNNER_TEMP}/ios-cmake/ios.toolchain.cmake" \
+            -DPLATFORM=SIMULATOR64 \
+            -DDEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}" \
+            -DENABLE_BITCODE=OFF \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY=""
+          cmake --build build-sim-x64 --config Release -- \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          test -f build-sim-x64/build/Release/pow_links.framework/pow_links
+          cp -a build-sim-x64/build/Release/pow_links.framework simulator64/pow_links.framework
+
       - name: Build ios-simulator-arm64 framework
         run: |
-          cmake CMakeLists.txt -G Xcode -DCMAKE_TOOLCHAIN_FILE=ios-cmake/ios.toolchain.cmake -DPLATFORM=SIMULATORARM64
-          cmake --build . --config Release
-          cp -R build/Release/pow_links.framework/ simulatorarm64/pow_links.framework
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
-      - name: Build darwin dynamic library and framework
+          set -euo pipefail
+          cmake -S . -B build-sim-arm64 -G Xcode \
+            -DCMAKE_TOOLCHAIN_FILE="${RUNNER_TEMP}/ios-cmake/ios.toolchain.cmake" \
+            -DPLATFORM=SIMULATORARM64 \
+            -DDEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}" \
+            -DENABLE_BITCODE=OFF \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY=""
+          cmake --build build-sim-arm64 --config Release -- \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          test -f build-sim-arm64/build/Release/pow_links.framework/pow_links
+          cp -a build-sim-arm64/build/Release/pow_links.framework simulatorarm64/pow_links.framework
+
+      - name: Create fat ios-simulator framework
         run: |
-          cmake CMakeLists.txt
-          cmake --build . --config Release
-          cp -R build/pow_links.framework/ darwin/pow_links.framework
-          cp build/pow_links.framework/Versions/C/pow_links darwin/libpow_links.dylib
-          cp build/generator darwin/generator
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
-      - name: Create simulator
+          set -euo pipefail
+          cp -a simulator64/pow_links.framework simulator/pow_links.framework
+          lipo -create \
+            simulator64/pow_links.framework/pow_links \
+            simulatorarm64/pow_links.framework/pow_links \
+            -output simulator/pow_links.framework/pow_links
+
+      - name: Build darwin universal framework and dynamic library
         run: |
-          cp -r ./simulator64/pow_links.framework simulator/
-          lipo -create simulator64/pow_links.framework/pow_links simulatorarm64/pow_links.framework/pow_links -output simulator/pow_links.framework/pow_links
+          set -euo pipefail
+          cmake -S . -B build-darwin -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-darwin --config Release --parallel
+          cp -a build-darwin/build/pow_links.framework darwin/pow_links.framework
+          cp -L build-darwin/build/pow_links.framework/Versions/C/pow_links darwin/libpow_links.dylib
+          cp build-darwin/build/generator darwin/generator
+
       - name: Build wasm
-        run: emcc -O3 -s WASM=1 -s EXTRA_EXPORTED_RUNTIME_METHODS='["cwrap"]' -s EXPORT_ALL=1 -s LINKABLE=1 src/pow_links.cpp SHA3IUF/sha3.c src/bridge.cpp -o wasm/znn-pow-links.js
+        run: |
+          set -euo pipefail
+          emcc -O3 -c SHA3IUF/sha3.c -o wasm/sha3.o
+          em++ -O3 -std=c++17 --no-entry \
+            -s WASM=1 \
+            -s ALLOW_MEMORY_GROWTH=1 \
+            -s EXPORTED_FUNCTIONS='["_generatePoW","_benchmark","_malloc","_free"]' \
+            -s EXPORTED_RUNTIME_METHODS='["cwrap","UTF8ToString","stringToUTF8"]' \
+            src/pow_links.cpp src/bridge.cpp wasm/sha3.o \
+            -o wasm/znn-pow-links.js
+          rm -f wasm/sha3.o
+
+      - name: Smoke test wasm module
+        run: |
+          node - <<'JS'
+          const fs = require('fs');
+          const path = require('path');
+
+          const wasmDir = path.resolve('wasm');
+          const jsPath = path.join(wasmDir, 'znn-pow-links.js');
+          const code = fs.readFileSync(jsPath, 'utf8');
+
+          let ran = false;
+          process.on('beforeExit', () => {
+            if (!ran) {
+              console.error('ERROR: Wasm smoke test did not complete onRuntimeInitialized');
+              process.exit(1);
+            }
+          });
+
+          const Module = {
+            onRuntimeInitialized() {
+              try {
+                if (typeof Module.cwrap !== 'function' ||
+                    typeof Module.UTF8ToString !== 'function' ||
+                    typeof Module.stringToUTF8 !== 'function') {
+                  throw new Error('Required Emscripten runtime methods are missing');
+                }
+
+                const benchmark = Module.cwrap('benchmark', 'number', ['string']);
+                const ptr = benchmark('100000');
+                if (!ptr) {
+                  throw new Error('benchmark("100000") returned null pointer');
+                }
+                try {
+                  const got = Module.UTF8ToString(ptr);
+                  if (got !== '2ffd000000000000') {
+                    throw new Error(`Wasm benchmark("100000") mismatch: ${got} != 2ffd000000000000`);
+                  }
+                  console.log(`WASM_SMOKE_OK benchmark(100000)=${got}`);
+                } finally {
+                  Module._free(ptr);
+                }
+
+                const zeroPtr = benchmark('0');
+                if (!zeroPtr) {
+                  throw new Error('benchmark("0") returned null pointer');
+                }
+                try {
+                  const zeroGot = Module.UTF8ToString(zeroPtr);
+                  if (zeroGot !== '0000000000000000') {
+                    throw new Error(`Wasm benchmark("0") mismatch: ${zeroGot} != 0000000000000000`);
+                  }
+                  console.log(`WASM_SMOKE_OK benchmark(0)=${zeroGot}`);
+                } finally {
+                  Module._free(zeroPtr);
+                }
+
+                const generatePoW = Module.cwrap('generatePoW', 'number', ['string', 'string']);
+                const genPtr = generatePoW('0'.repeat(64), '100000');
+                if (!genPtr) {
+                  throw new Error('generatePoW returned null pointer');
+                }
+                try {
+                  const genGot = Module.UTF8ToString(genPtr);
+                  if (!/^[0-9a-f]{16}$/.test(genGot)) {
+                    throw new Error(`Invalid Wasm generatePoW nonce: ${genGot}`);
+                  }
+                  console.log(`WASM_SMOKE_OK generatePoW(100000)=${genGot}`);
+                } finally {
+                  Module._free(genPtr);
+                }
+
+                ran = true;
+              } catch (err) {
+                console.error(err);
+                process.exit(1);
+              }
+            }
+          };
+
+          const run = new Function('require', '__dirname', '__filename', 'process', 'Buffer', 'Module', code);
+          run(require, wasmDir, jsPath, process, Buffer, Module);
+          JS
+
       - name: Create xcframework
-        run: xcodebuild -create-xcframework -framework darwin/pow_links.framework -framework ios64/pow_links.framework -framework simulator/pow_links.framework -output pow_links.xcframework
+        run: |
+          xcodebuild -create-xcframework \
+            -framework darwin/pow_links.framework \
+            -framework ios64/pow_links.framework \
+            -framework simulator/pow_links.framework \
+            -output pow_links.xcframework
+
+      - name: Verify Apple binaries, symbol visibility, xcframework, and runtime
+        run: |
+          set -euo pipefail
+
+          check_apple_binary() {
+            local bin="$1"
+            shift
+            local expected_archs=("$@")
+            local actual_archs
+            actual_archs="$(lipo -archs "${bin}")"
+            echo "Checking ${bin} (archs: ${actual_archs})"
+            for arch in "${expected_archs[@]}"; do
+              if ! grep -qw "${arch}" <<< "${actual_archs}"; then
+                echo "ERROR: ${bin} missing expected arch ${arch} (got: ${actual_archs})"
+                exit 1
+              fi
+              local syms
+              syms="$(nm -arch "${arch}" -gU "${bin}" | awk '$2 == "T" { print $3 }' | sort)"
+              local expected_syms
+              expected_syms="$(printf '_benchmark\n_generatePoW\n')"
+              if [[ "${syms}" != "${expected_syms}" ]]; then
+                echo "ERROR: ${bin} (${arch}) unexpected exported symbols:"
+                echo "${syms}"
+                exit 1
+              fi
+            done
+          }
+
+          check_apple_binary darwin/libpow_links.dylib arm64 x86_64
+          check_apple_binary ios64/pow_links.framework/pow_links arm64
+          check_apple_binary simulator/pow_links.framework/pow_links arm64 x86_64
+
+          # Verify macOS default deployment target (12.0) and Mach-O version metadata
+          OTOOL_OUT="$(otool -l darwin/libpow_links.dylib)"
+          grep -q "minos 12\.0" <<< "${OTOOL_OUT}" || { echo "Expected minos 12.0"; exit 1; }
+          grep -q "current version 0\.1\.0" <<< "${OTOOL_OUT}" || { echo "Expected current version 0.1.0"; exit 1; }
+          grep -q "compatibility version 0\.1\.0" <<< "${OTOOL_OUT}" || { echo "Expected compatibility version 0.1.0"; exit 1; }
+
+          test -f pow_links.xcframework/ios-arm64/pow_links.framework/pow_links
+          test -f pow_links.xcframework/ios-arm64_x86_64-simulator/pow_links.framework/pow_links
+          test -f pow_links.xcframework/macos-arm64_x86_64/pow_links.framework/Versions/C/pow_links
+
+          test -s wasm/znn-pow-links.js
+          test -s wasm/znn-pow-links.wasm
+
+          # Runtime known-answer smoke test via ctypes on macOS
+          python3 - <<'PY'
+          import ctypes, re
+
+          lib = ctypes.CDLL('./darwin/libpow_links.dylib')
+          libc = ctypes.CDLL(None)
+          libc.free.argtypes = [ctypes.c_void_p]
+
+          lib.benchmark.argtypes = [ctypes.c_char_p]
+          lib.benchmark.restype = ctypes.c_void_p
+          lib.generatePoW.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+          lib.generatePoW.restype = ctypes.c_void_p
+
+          def call_and_free(ptr):
+              assert ptr, 'Native function returned NULL'
+              try:
+                  return ctypes.c_char_p(ptr).value.decode('ascii')
+              finally:
+                  libc.free(ptr)
+
+          got_100k = call_and_free(lib.benchmark(b'100000'))
+          assert got_100k == '2ffd000000000000', f'macOS benchmark(100000) mismatch: {got_100k}'
+
+          got_zero = call_and_free(lib.benchmark(b'0'))
+          assert got_zero == '0000000000000000', f'macOS benchmark(0) mismatch: {got_zero}'
+
+          got_neg = call_and_free(lib.benchmark(b'-1'))
+          assert got_neg == '0000000000000000', f'macOS benchmark(-1) mismatch: {got_neg}'
+
+          nonce = call_and_free(lib.generatePoW(b'0' * 64, b'100000'))
+          assert re.fullmatch(r'[0-9a-f]{16}', nonce), f'Invalid macOS nonce: {nonce}'
+
+          print(f'MACOS_SMOKE_OK benchmark(100000)={got_100k} benchmark(0)={got_zero} generatePoW={nonce}')
+          PY
+
+          ./darwin/generator 100000 0000000000000000000000000000000000000000000000000000000000000000
+
       - name: Archive files
         run: |
-          zip -r pow_links.xcframework.zip pow_links.xcframework
+          zip -ry pow_links.xcframework.zip pow_links.xcframework
           zip -j libpow_links-darwin-universal.zip darwin/libpow_links.dylib darwin/generator
           zip -jr libpow_links-wasm.zip wasm/*
-      - name: Copy archived files to releases
-        run: cp pow_links.xcframework.zip libpow_links-darwin-universal.zip libpow_links-wasm.zip releases/
-      - uses: actions/upload-artifact@v3
+          cp pow_links.xcframework.zip libpow_links-darwin-universal.zip libpow_links-wasm.zip releases/
+
+      - uses: actions/upload-artifact@v4
         with:
           name: macos-artifacts
           path: releases/
+
   build-linux:
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
       - name: Setup environment
         run: |
-          sudo apt update
-          sudo apt upgrade -y
-          sudo apt install -y build-essential cmake zip unzip wget mingw-w64 gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            zip \
+            unzip \
+            wget \
+            mingw-w64 \
+            python3
           cmake --version
-      - name: Create output directories for resulting binaries
+
+      - name: Create output directories
         run: |
-          mkdir linux-amd64
-          mkdir linux-arm64
-          mkdir android-arm64_v8a
-          mkdir android-x86_64
-          mkdir windows-amd64
-          mkdir releases
-      - name: Build linux-amd64 shared library
+          mkdir -p \
+            linux-amd64 \
+            linux-arm64 \
+            android-arm64_v8a \
+            android-x86_64 \
+            android-armeabi_v7a \
+            windows-amd64 \
+            releases
+
+      - name: Build linux-amd64 and linux-arm64 in debian:bullseye-slim
         run: |
-          cmake CMakeLists.txt
-          cmake --build . --config Release
-          cp build/libpow_links.so linux-amd64/libpow_links.so
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
-      - name: Build linux-arm64 shared library
-        run: |
-          cmake CMakeLists.txt -DCMAKE_TOOLCHAIN_FILE=aarch64-linux-gnu.cmake
-          cmake --build . --config Release
-          cp build/libpow_links.so linux-arm64/libpow_links.so
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
+          docker run --rm \
+            -v "${PWD}:/work" \
+            -w /work \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            debian:bullseye-slim@sha256:e5b6442dd2e9684cf5e87d8338b5968f3b348636fc0be6d7850a381e3731a2bd bash -euo pipefail -c '
+              printf "deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian-security bullseye-security main\n" > /etc/apt/sources.list
+              rm -f /etc/apt/sources.list.d/*
+              apt-get -o Acquire::Check-Valid-Until=false update
+              apt-get install -y \
+                build-essential \
+                cmake \
+                gcc-aarch64-linux-gnu \
+                g++-aarch64-linux-gnu \
+                libc6-dev-arm64-cross \
+                binutils-aarch64-linux-gnu
+
+              cmake -S /work -B /tmp/build-linux-amd64 -DCMAKE_BUILD_TYPE=Release
+              cmake --build /tmp/build-linux-amd64 --config Release --parallel
+              strip --strip-unneeded /tmp/build-linux-amd64/build/libpow_links.so
+              cp /tmp/build-linux-amd64/build/libpow_links.so /work/linux-amd64/libpow_links.so
+              cp /tmp/build-linux-amd64/build/generator /work/linux-amd64-generator
+
+              cmake -S /work -B /tmp/build-linux-arm64 \
+                -DCMAKE_TOOLCHAIN_FILE=/work/aarch64-linux-gnu.cmake \
+                -DCMAKE_BUILD_TYPE=Release
+              cmake --build /tmp/build-linux-arm64 --config Release --parallel
+              aarch64-linux-gnu-strip --strip-unneeded /tmp/build-linux-arm64/build/libpow_links.so
+              cp /tmp/build-linux-arm64/build/libpow_links.so /work/linux-arm64/libpow_links.so
+
+              chown "${HOST_UID}:${HOST_GID}" \
+                /work/linux-amd64/libpow_links.so \
+                /work/linux-arm64/libpow_links.so \
+                /work/linux-amd64-generator
+            '
+
       - name: Setup Android NDK
         run: |
-          wget -q https://dl.google.com/android/repository/android-ndk-r25-linux.zip
-          unzip -q android-ndk-r25-linux.zip
-      - name: Build android-arm64_v8a shared library
+          set -euo pipefail
+          NDK_ZIP="${RUNNER_TEMP}/android-ndk-${ANDROID_NDK_VERSION}-linux.zip"
+          wget -q "https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip" -O "${NDK_ZIP}"
+          echo "${ANDROID_NDK_SHA256}  ${NDK_ZIP}" | sha256sum -c -
+          unzip -q "${NDK_ZIP}" -d "${RUNNER_TEMP}"
+          rm -f "${NDK_ZIP}"
+          NDK_DIR="${RUNNER_TEMP}/android-ndk-${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "LLVM_TOOLCHAIN=${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "${GITHUB_ENV}"
+
+      - name: Build Android shared libraries (arm64-v8a, x86_64, armeabi-v7a)
         run: |
-          cmake CMakeLists.txt -DCMAKE_SYSTEM_NAME=Android -DCMAKE_ANDROID_ARCH_ABI=arm64-v8a -DCMAKE_ANDROID_NDK=/home/runner/work/znn-pow-links-cpp/znn-pow-links-cpp/android-ndk-r25 -DCMAKE_ANDROID_STL_TYPE=c++_shared
-          cmake --build . --config Release
-          cp build/libpow_links.so android-arm64_v8a/libpow_links.so
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
-      - name: Build android-x86_64 shared library
-        run: |
-          cmake CMakeLists.txt -DCMAKE_SYSTEM_NAME=Android -DCMAKE_ANDROID_ARCH_ABI=x86_64 -DCMAKE_ANDROID_NDK=/home/runner/work/znn-pow-links-cpp/znn-pow-links-cpp/android-ndk-r25 -DCMAKE_ANDROID_STL_TYPE=c++_shared
-          cmake --build . --config Release
-          cp build/libpow_links.so android-x86_64/libpow_links.so
-      - name: Cleanup action
-        run: rm -rf CMakeFiles/ CMakeCache.txt build/*
+          set -euo pipefail
+          for entry in "arm64-v8a:android-arm64_v8a" "x86_64:android-x86_64" "armeabi-v7a:android-armeabi_v7a"; do
+            ABI="${entry%%:*}"
+            OUT_DIR="${entry##*:}"
+            BUILD_DIR="build-android-${ABI}"
+            echo "Building Android ABI ${ABI} -> ${OUT_DIR}"
+            cmake -S . -B "${BUILD_DIR}" \
+              -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK}/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="${ABI}" \
+              -DANDROID_PLATFORM=android-21 \
+              -DANDROID_STL=c++_static \
+              -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+              -DCMAKE_BUILD_TYPE=Release
+            cmake --build "${BUILD_DIR}" --config Release --parallel
+            "${LLVM_TOOLCHAIN}/llvm-strip" --strip-unneeded "${BUILD_DIR}/build/libpow_links.so"
+            cp "${BUILD_DIR}/build/libpow_links.so" "${OUT_DIR}/libpow_links.so"
+          done
+
       - name: Build windows-amd64 dynamic library
         run: |
-          cmake CMakeLists.txt -DCMAKE_TOOLCHAIN_FILE=mingw-w64-x86_64.cmake
-          cmake --build . --config Release
-          cp build/libpow_links.dll windows-amd64/libpow_links.dll
-          cp build/generator.exe windows-amd64/generator.exe
+          set -euo pipefail
+          cmake -S . -B build-windows-amd64 \
+            -DCMAKE_TOOLCHAIN_FILE="${GITHUB_WORKSPACE}/mingw-w64-x86_64.cmake" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-windows-amd64 --config Release --parallel
+          x86_64-w64-mingw32-strip --strip-unneeded build-windows-amd64/build/libpow_links.dll
+          cp build-windows-amd64/build/libpow_links.dll windows-amd64/libpow_links.dll
+          cp build-windows-amd64/build/generator.exe windows-amd64/generator.exe
+
+      - name: Verify Android 16 KB alignment, Linux GLIBC ceiling, symbol hygiene, and runtime
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ctypes
+          import os
+          import re
+          import subprocess
+
+          llvm_readelf = os.path.join(os.environ["LLVM_TOOLCHAIN"], "llvm-readelf")
+          max_glibc_str = os.environ["LINUX_MAX_GLIBC"]
+          max_glibc = tuple(int(p) for p in max_glibc_str.split("."))
+
+          def run(cmd):
+              return subprocess.check_output(cmd, text=True)
+
+          def check_elf_exports(readelf_bin, so_path):
+              out = run([readelf_bin, "--dyn-syms", "-W", so_path])
+              exported_funcs = set()
+              for line in out.splitlines():
+                  parts = line.split()
+                  if (len(parts) >= 8 and parts[3] == "FUNC" and
+                          parts[4] in ("GLOBAL", "WEAK") and
+                          parts[5] == "DEFAULT" and
+                          parts[6] != "UND"):
+                      name = parts[7].split("@")[0]
+                      exported_funcs.add(name)
+              allowed_crt = {"_init", "_fini"}
+              non_crt = exported_funcs - allowed_crt
+              if non_crt != {"generatePoW", "benchmark"}:
+                  raise RuntimeError(
+                      f"{so_path}: expected strictly {{benchmark, generatePoW}} exported functions, "
+                      f"got {sorted(non_crt)}"
+                  )
+              print(f"OK strict exports ({sorted(non_crt)}): {so_path}")
+
+          def check_android_so(so_path):
+              # 1. Verify PT_LOAD 16 KB (0x4000) alignment
+              phdrs = run([llvm_readelf, "-lW", so_path])
+              load_aligns = []
+              for line in phdrs.splitlines():
+                  parts = line.split()
+                  if parts and parts[0] == "LOAD":
+                      load_aligns.append(int(parts[-1], 0))
+              if not load_aligns:
+                  raise RuntimeError(f"{so_path}: no PT_LOAD segments found")
+              bad = [hex(a) for a in load_aligns if a < 16384 or (a % 16384) != 0]
+              if bad:
+                  raise RuntimeError(
+                      f"{so_path}: expected 16 KB (0x4000) PT_LOAD alignment, "
+                      f"got {[hex(a) for a in load_aligns]}"
+                  )
+              print(f"OK PT_LOAD align ({[hex(a) for a in load_aligns]}): {so_path}")
+
+              # 2. Verify strict exported FFI symbols (no leaked libc++/sha3 symbols)
+              check_elf_exports(llvm_readelf, so_path)
+
+              # 3. Verify SONAME and zero libc++_shared.so dependency
+              dyn = run([llvm_readelf, "-dW", so_path])
+              if "libc++_shared.so" in dyn:
+                  raise RuntimeError(f"{so_path}: unexpected DT_NEEDED dependency on libc++_shared.so")
+              if "[libpow_links.so]" not in dyn:
+                  raise RuntimeError(f"{so_path}: expected SONAME [libpow_links.so], got:\n{dyn}")
+              print(f"OK DT_NEEDED/SONAME (no libc++_shared.so): {so_path}")
+
+          def check_linux_glibc(so_path):
+              out = run([llvm_readelf, "-V", so_path])
+              versions = sorted(
+                  {tuple(int(p) for p in m.split(".")) for m in re.findall(r"GLIBC_([0-9]+(?:\.[0-9]+)+)", out)}
+              )
+              if not versions:
+                  raise RuntimeError(f"{so_path}: no GLIBC symbol versions found")
+              ver_strs = [".".join(map(str, v)) for v in versions]
+              print(f"{so_path} GLIBC versions: {ver_strs}")
+              too_new = [".".join(map(str, v)) for v in versions if v > max_glibc]
+              if too_new:
+                  raise RuntimeError(
+                      f"{so_path}: requires GLIBC > {max_glibc_str}: {too_new}"
+                  )
+
+          check_android_so("android-arm64_v8a/libpow_links.so")
+          check_android_so("android-x86_64/libpow_links.so")
+          check_android_so("android-armeabi_v7a/libpow_links.so")
+
+          for linux_so in ("linux-amd64/libpow_links.so", "linux-arm64/libpow_links.so"):
+              check_elf_exports(llvm_readelf, linux_so)
+              check_linux_glibc(linux_so)
+
+          # Runtime known-answer smoke test via ctypes on linux-amd64
+          lib = ctypes.CDLL("./linux-amd64/libpow_links.so")
+          libc = ctypes.CDLL(None)
+          libc.free.argtypes = [ctypes.c_void_p]
+
+          lib.benchmark.argtypes = [ctypes.c_char_p]
+          lib.benchmark.restype = ctypes.c_void_p
+          lib.generatePoW.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+          lib.generatePoW.restype = ctypes.c_void_p
+
+          def call_and_free(ptr):
+              assert ptr, "Native function returned NULL"
+              try:
+                  return ctypes.c_char_p(ptr).value.decode("ascii")
+              finally:
+                  libc.free(ptr)
+
+          got_100k = call_and_free(lib.benchmark(b"100000"))
+          assert got_100k == "2ffd000000000000", f"Linux benchmark(100000) mismatch: {got_100k}"
+
+          got_zero = call_and_free(lib.benchmark(b"0"))
+          assert got_zero == "0000000000000000", f"Linux benchmark(0) mismatch: {got_zero}"
+
+          got_neg = call_and_free(lib.benchmark(b"-1"))
+          assert got_neg == "0000000000000000", f"Linux benchmark(-1) mismatch: {got_neg}"
+
+          nonce = call_and_free(lib.generatePoW(b"0" * 64, b"100000"))
+          assert re.fullmatch(r"[0-9a-f]{16}", nonce), f"Invalid Linux nonce: {nonce}"
+          print(f"LINUX_SMOKE_OK benchmark(100000)={got_100k} benchmark(0)={got_zero} generatePoW={nonce}")
+
+          win_dump = run(["x86_64-w64-mingw32-objdump", "-p", "windows-amd64/libpow_links.dll"])
+          for sym in ("generatePoW", "benchmark"):
+              if sym not in win_dump:
+                  raise RuntimeError(f"windows-amd64/libpow_links.dll: missing export {sym}")
+          for bad_dll in ("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll"):
+              if bad_dll in win_dump:
+                  raise RuntimeError(f"windows-amd64/libpow_links.dll: unexpected runtime dependency on {bad_dll}")
+          print("OK Windows DLL exports and static runtime: windows-amd64/libpow_links.dll")
+          PY
+
+          ./linux-amd64-generator 100000 0000000000000000000000000000000000000000000000000000000000000000
+
       - name: Archive files
         run: |
           zip -jr libpow_links-linux-amd64.zip linux-amd64/*
           zip -jr libpow_links-linux-arm64.zip linux-arm64/*
           zip -jr libpow_links-android-arm64_v8a.zip android-arm64_v8a/*
           zip -jr libpow_links-android-x86_64.zip android-x86_64/*
+          zip -jr libpow_links-android-armeabi_v7a.zip android-armeabi_v7a/*
           zip -jr libpow_links-windows-amd64.zip windows-amd64/*
-      - name: Copy archived files to releases
-        run: cp libpow_links-linux-amd64.zip  libpow_links-linux-arm64.zip libpow_links-android-arm64_v8a.zip libpow_links-android-x86_64.zip libpow_links-windows-amd64.zip releases/
-      - uses: actions/upload-artifact@v3
+          cp \
+            libpow_links-linux-amd64.zip \
+            libpow_links-linux-arm64.zip \
+            libpow_links-android-arm64_v8a.zip \
+            libpow_links-android-x86_64.zip \
+            libpow_links-android-armeabi_v7a.zip \
+            libpow_links-windows-amd64.zip \
+            releases/
+
+      - uses: actions/upload-artifact@v4
         with:
           name: linux-artifacts
           path: releases/
-  make-release:
-        needs: [build-macos, build-linux]
-        runs-on: ubuntu-20.04
-        steps:
-          - uses: actions/download-artifact@v3
-            with:
-              name: macos-artifacts
-          - uses: actions/download-artifact@v3
-            with:
-              name: linux-artifacts
-          - name: Prepare releases directory
-            run: |
-              mkdir releases
-              cp pow_links.xcframework.zip libpow_links-darwin-universal.zip libpow_links-wasm.zip libpow_links-linux-amd64.zip libpow_links-linux-arm64.zip libpow_links-android-arm64_v8a.zip libpow_links-android-x86_64.zip libpow_links-windows-amd64.zip releases/
-          - name: Generate checksums
-            run: |
-              cd releases
-              echo $(sha256sum *)
-              echo $(sha256sum *) >> SHA256CHECKSUMS.txt
-          - name: Upload files to a GitHub release
-            uses: svenstaro/upload-release-action@2.6.1
-            with:
-              repo_token: ${{ secrets.GITHUB_TOKEN }}
-              file: releases/*
-              tag: v0.0.1-alpha
-              file_glob: true
-              overwrite: true
-              body: ""
+
+  package-release:
+    needs: [build-macos, build-linux]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-artifacts
+          path: releases
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-artifacts
+          path: releases
+
+      - name: Verify release archives, inner filenames, and SHA256CHECKSUMS.txt
+        run: |
+          set -euo pipefail
+          cd releases
+          EXPECTED_FILES=(
+            pow_links.xcframework.zip
+            libpow_links-darwin-universal.zip
+            libpow_links-wasm.zip
+            libpow_links-linux-amd64.zip
+            libpow_links-linux-arm64.zip
+            libpow_links-android-arm64_v8a.zip
+            libpow_links-android-x86_64.zip
+            libpow_links-android-armeabi_v7a.zip
+            libpow_links-windows-amd64.zip
+          )
+          for f in "${EXPECTED_FILES[@]}"; do
+            test -s "${f}" || { echo "Missing or empty artifact: ${f}"; exit 1; }
+            unzip -tq "${f}"
+          done
+
+          check_zip_entry() {
+            local archive="$1"
+            local expected_entry="$2"
+            local entries
+            entries="$(unzip -Z1 "${archive}")"
+            grep -qxF "${expected_entry}" <<< "${entries}" || {
+              echo "ERROR: ${archive} missing expected entry '${expected_entry}'. Entries:"
+              echo "${entries}"
+              exit 1
+            }
+          }
+
+          check_zip_entry libpow_links-linux-amd64.zip libpow_links.so
+          check_zip_entry libpow_links-linux-arm64.zip libpow_links.so
+          check_zip_entry libpow_links-windows-amd64.zip libpow_links.dll
+          check_zip_entry libpow_links-windows-amd64.zip generator.exe
+          check_zip_entry libpow_links-darwin-universal.zip libpow_links.dylib
+          check_zip_entry libpow_links-darwin-universal.zip generator
+          check_zip_entry libpow_links-android-arm64_v8a.zip libpow_links.so
+          check_zip_entry libpow_links-android-x86_64.zip libpow_links.so
+          check_zip_entry libpow_links-android-armeabi_v7a.zip libpow_links.so
+          check_zip_entry libpow_links-wasm.zip znn-pow-links.js
+          check_zip_entry libpow_links-wasm.zip znn-pow-links.wasm
+          check_zip_entry pow_links.xcframework.zip pow_links.xcframework/Info.plist
+          check_zip_entry pow_links.xcframework.zip pow_links.xcframework/ios-arm64/pow_links.framework/pow_links
+          check_zip_entry pow_links.xcframework.zip pow_links.xcframework/ios-arm64_x86_64-simulator/pow_links.framework/pow_links
+          check_zip_entry pow_links.xcframework.zip pow_links.xcframework/macos-arm64_x86_64/pow_links.framework/Versions/C/pow_links
+
+          LC_ALL=C sha256sum "${EXPECTED_FILES[@]}" > SHA256CHECKSUMS.txt
+          cat SHA256CHECKSUMS.txt
+          sha256sum -c SHA256CHECKSUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: releases/
+
+  publish-release:
+    needs: [package-release]
+    runs-on: ubuntu-22.04
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/master' &&
+       inputs.release_tag != '')
+    concurrency:
+      group: release-${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Pre-flight validate release tag, release, and remote tag SHA
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "${RELEASE_TAG}" =~ ${TAG_REGEX} ]]; then
+            echo "ERROR: release tag '${RELEASE_TAG}' must match ${TAG_REGEX}"
+            exit 1
+          fi
+
+          # Fail loudly if a GitHub release already exists for this tag.
+          set +e
+          RELEASE_CHECK_OUT="$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" 2>&1)"
+          RELEASE_CHECK_RC=$?
+          set -e
+          if [[ ${RELEASE_CHECK_RC} -eq 0 ]]; then
+            echo "ERROR: GitHub release '${RELEASE_TAG}' already exists"
+            exit 1
+          elif [[ "${RELEASE_CHECK_OUT}" != *"release not found"* ]]; then
+            echo "ERROR: failed to inspect release '${RELEASE_TAG}': ${RELEASE_CHECK_OUT}"
+            exit 1
+          fi
+
+          # If the tag already exists remotely, require it to resolve to GITHUB_SHA.
+          REMOTE_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          TAG_REFS="$(git ls-remote --tags "${REMOTE_URL}" "refs/tags/${RELEASE_TAG}^{}" "refs/tags/${RELEASE_TAG}")"
+          if [[ -n "${TAG_REFS}" ]]; then
+            TAG_SHA="$(awk -v tag="refs/tags/${RELEASE_TAG}" '
+              $2 == tag "^{}" { peeled = $1 }
+              $2 == tag { direct = $1 }
+              END { print (peeled != "" ? peeled : direct) }
+            ' <<< "${TAG_REFS}")"
+            if [[ "${TAG_SHA}" != "${GITHUB_SHA}" ]]; then
+              echo "ERROR: remote tag '${RELEASE_TAG}' points to ${TAG_SHA}, expected ${GITHUB_SHA}"
+              exit 1
+            fi
+          fi
+
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "${GITHUB_ENV}"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: releases
+
+      - name: Verify release bundle checksums
+        run: |
+          set -euo pipefail
+          cd releases
+          sha256sum -c SHA256CHECKSUMS.txt
+
+      - name: Upload files to a GitHub release
+        uses: svenstaro/upload-release-action@29e53e917877a24fad85510ded594ab3c9ca12de # 2.11.5
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: releases/*
+          tag: ${{ env.RELEASE_TAG }}
+          target_commit: ${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
+          file_glob: true
+          overwrite: false
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
+          make_latest: ${{ !contains(env.RELEASE_TAG, '-') }}
+          release_name: "PoW Links Library ${{ env.RELEASE_TAG }}"
+          body: ""

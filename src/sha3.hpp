@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include "../SHA3IUF/sha3.h"
 
 extern "C" void sha3_Init256(sha3_context*);
