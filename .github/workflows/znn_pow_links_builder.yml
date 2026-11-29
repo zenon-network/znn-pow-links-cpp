@@ -149,6 +149,14 @@ jobs:
           const jsPath = path.join(wasmDir, 'znn-pow-links.js');
           const code = fs.readFileSync(jsPath, 'utf8');
 
+          let ran = false;
+          process.on('beforeExit', () => {
+            if (!ran) {
+              console.error('ERROR: Wasm smoke test did not complete onRuntimeInitialized');
+              process.exit(1);
+            }
+          });
+
           const Module = {
             onRuntimeInitialized() {
               try {
@@ -186,6 +194,23 @@ jobs:
                 } finally {
                   Module._free(zeroPtr);
                 }
+
+                const generatePoW = Module.cwrap('generatePoW', 'number', ['string', 'string']);
+                const genPtr = generatePoW('0'.repeat(64), '100000');
+                if (!genPtr) {
+                  throw new Error('generatePoW returned null pointer');
+                }
+                try {
+                  const genGot = Module.UTF8ToString(genPtr);
+                  if (!/^[0-9a-f]{16}$/.test(genGot)) {
+                    throw new Error(`Invalid Wasm generatePoW nonce: ${genGot}`);
+                  }
+                  console.log(`WASM_SMOKE_OK generatePoW(100000)=${genGot}`);
+                } finally {
+                  Module._free(genPtr);
+                }
+
+                ran = true;
               } catch (err) {
                 console.error(err);
                 process.exit(1);
@@ -340,7 +365,7 @@ jobs:
             -e DEBIAN_FRONTEND=noninteractive \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
-            debian:bullseye-slim bash -euo pipefail -c '
+            debian:bullseye-slim@sha256:e5b6442dd2e9684cf5e87d8338b5968f3b348636fc0be6d7850a381e3731a2bd bash -euo pipefail -c '
               printf "deb http://archive.debian.org/debian bullseye main\ndeb http://archive.debian.org/debian-security bullseye-security main\n" > /etc/apt/sources.list
               rm -f /etc/apt/sources.list.d/*
               apt-get -o Acquire::Check-Valid-Until=false update
@@ -641,26 +666,56 @@ jobs:
     needs: [package-release]
     runs-on: ubuntu-22.04
     if: >-
-      github.event_name != 'pull_request' &&
-      (startsWith(github.ref, 'refs/tags/v') ||
-       (github.event_name == 'workflow_dispatch' &&
-        github.ref == 'refs/heads/master' &&
-        inputs.release_tag != ''))
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/master' &&
+       inputs.release_tag != '')
     concurrency:
-      group: release-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+      group: release-${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
       cancel-in-progress: false
     permissions:
       contents: write
     steps:
-      - name: Validate release tag
+      - name: Pre-flight validate release tag, release, and remote tag SHA
         env:
-          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-            echo "ERROR: release tag '${RELEASE_TAG}' must match ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$"
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "${RELEASE_TAG}" =~ ${TAG_REGEX} ]]; then
+            echo "ERROR: release tag '${RELEASE_TAG}' must match ${TAG_REGEX}"
             exit 1
           fi
+
+          # Fail loudly if a GitHub release already exists for this tag.
+          set +e
+          RELEASE_CHECK_OUT="$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" 2>&1)"
+          RELEASE_CHECK_RC=$?
+          set -e
+          if [[ ${RELEASE_CHECK_RC} -eq 0 ]]; then
+            echo "ERROR: GitHub release '${RELEASE_TAG}' already exists"
+            exit 1
+          elif [[ "${RELEASE_CHECK_OUT}" != *"release not found"* ]]; then
+            echo "ERROR: failed to inspect release '${RELEASE_TAG}': ${RELEASE_CHECK_OUT}"
+            exit 1
+          fi
+
+          # If the tag already exists remotely, require it to resolve to GITHUB_SHA.
+          REMOTE_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          TAG_REFS="$(git ls-remote --tags "${REMOTE_URL}" "refs/tags/${RELEASE_TAG}^{}" "refs/tags/${RELEASE_TAG}")"
+          if [[ -n "${TAG_REFS}" ]]; then
+            TAG_SHA="$(awk -v tag="refs/tags/${RELEASE_TAG}" '
+              $2 == tag "^{}" { peeled = $1 }
+              $2 == tag { direct = $1 }
+              END { print (peeled != "" ? peeled : direct) }
+            ' <<< "${TAG_REFS}")"
+            if [[ "${TAG_SHA}" != "${GITHUB_SHA}" ]]; then
+              echo "ERROR: remote tag '${RELEASE_TAG}' points to ${TAG_SHA}, expected ${GITHUB_SHA}"
+              exit 1
+            fi
+          fi
+
           echo "RELEASE_TAG=${RELEASE_TAG}" >> "${GITHUB_ENV}"
 
       - uses: actions/download-artifact@v4
@@ -680,7 +735,7 @@ jobs:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
           file: releases/*
           tag: ${{ env.RELEASE_TAG }}
-          target_commit: ${{ github.sha }}
+          target_commit: ${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
           file_glob: true
           overwrite: false
           prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
